@@ -4,6 +4,7 @@ needs, a stdout that survives main's reconfigure, and the collaborators that wou
 sysfs, dmesg or a device, stubbed. Import before hil_test."""
 import io
 import sys
+import time
 import types
 
 # hil_test imports pyserial, which the bare pre-commit runner lacks; no test opens a port
@@ -26,17 +27,25 @@ def patch(test, obj, name, value):
     setattr(obj, name, value)
 
 
+def wait_for(cond, bound: float = 15) -> bool:
+    """Polls `cond` for up to `bound` s; its last value."""
+    deadline = time.monotonic() + bound
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
 def stub_device(test, usbtest, run_case):
-    """main() finds DEV, passes the host check, needs no pattern, dmesg or stranded sysfs,
+    """main() finds DEV, passes the host check, needs no pattern or stranded sysfs,
     and runs every case through `run_case(num, dev, testusb, quick, timeout)`."""
     patch(test, usbtest, 'find_device', lambda serial: dict(DEV))
     patch(test, usbtest, 'check_host_compat', lambda d: None)
     patch(test, usbtest, 'set_pattern', lambda v: None)
-    patch(test, usbtest, 'dmesg_tail', lambda: '')
-    patch(test, usbtest, '_hu', lambda: types.SimpleNamespace(path_stranded=lambda p: False))
+    patch(test, usbtest, '_uo', lambda: types.SimpleNamespace(path_stranded=lambda p: False,
+                                                              SYS_USB_DEVICES='/sys/bus/usb/devices'))
     patch(test, usbtest, 'run_case', run_case)
-    patch(test, usbtest, 'needs_sudo', lambda node: False)
-    patch(test, usbtest, 'sudo_forbidden', False)   # main() sets it; restored after the test
 
 
 def argv(test, *extra):

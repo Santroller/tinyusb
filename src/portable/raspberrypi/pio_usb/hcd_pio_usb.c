@@ -37,6 +37,11 @@
 
 static pio_usb_configuration_t pio_host_cfg = PIO_USB_DEFAULT_CONFIG;
 
+// Between hcd_init() and hcd_deinit(). We tear PIO-USB down fully on deinit (so the PIO can be reused, eg by the
+// hub output), rather than parking the ports as upstream does, so every hcd_init() is a fresh pio_usb_host_init().
+static volatile bool hcd_running = false;
+static bool port_in_reset[PIO_USB_ROOT_PORT_CNT]; // between hcd_port_reset() and hcd_port_reset_end(): lines in SE0
+
 //--------------------------------------------------------------------+
 // HCD API
 //--------------------------------------------------------------------+
@@ -51,6 +56,12 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   (void) rhport;
   (void) rh_init;
 
+  // before the first frame can run: its connect event must reach usbh
+  hcd_running = true;
+  for (uint8_t root_idx = 0; root_idx < PIO_USB_ROOT_PORT_CNT; root_idx++) {
+    port_in_reset[root_idx] = false;
+  }
+
   // To run USB SOF interrupt in core1, call this init in core1
   pio_usb_host_init(&pio_host_cfg);
 
@@ -60,6 +71,9 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 bool hcd_deinit(uint8_t rhport) {
   (void) rhport;
 
+  // Events from now on are dropped: the host stack is stopping
+  hcd_running = false;
+
   // must release the alarm pool/hardware alarm claimed by hcd_init, otherwise re-init leaks a hw alarm
   pio_usb_host_deinit();
 
@@ -68,12 +82,14 @@ bool hcd_deinit(uint8_t rhport) {
 
 void hcd_port_reset(uint8_t rhport) {
   uint8_t const pio_rhport = RHPORT_PIO(rhport);
+  port_in_reset[pio_rhport] = true;
   pio_usb_host_port_reset_start(pio_rhport);
 }
 
 void hcd_port_reset_end(uint8_t rhport) {
   uint8_t const pio_rhport = RHPORT_PIO(rhport);
   pio_usb_host_port_reset_end(pio_rhport);
+  port_in_reset[pio_rhport] = false;
 }
 
 bool hcd_port_connect_status(uint8_t rhport) {
@@ -81,6 +97,14 @@ bool hcd_port_connect_status(uint8_t rhport) {
 
   root_port_t *root = PIO_USB_ROOT_PORT(pio_rhport);
   port_pin_status_t line_state = pio_usb_bus_get_line_state(root);
+
+  // A frame does not check a suspended port for a detach, and looks for a new connection only on a port that is not
+  // connected. So a device that left while the port was suspended, e.g. during usbh's attach debounce (which then
+  // ends without a bus reset), would leave the port 'connected' for good, and no device attached later would be seen.
+  // Mark it disconnected, so the next frame detects a new connection. Not during a bus reset: the host drives SE0.
+  if (line_state == PORT_PIN_SE0 && root->connected && root->suspended && !port_in_reset[pio_rhport]) {
+    root->connected = false;
+  }
 
   return line_state != PORT_PIN_SE0;
 }
@@ -185,6 +209,15 @@ void __no_inline_not_in_flash_func(pio_usb_host_irq_handler)(uint8_t root_id) {
   uint8_t const tu_rhport = root_id + 1;
   root_port_t *rport = PIO_USB_ROOT_PORT(root_id);
   uint32_t const ints = rport->ints;
+
+  if (!hcd_running) {
+    // after hcd_deinit(): the host stack is stopped, its event queue may be gone
+    rport->ep_complete = 0;
+    rport->ep_stalled  = 0;
+    rport->ep_error    = 0;
+    rport->ints &= ~ints;
+    return;
+  }
 
   if ( ints & PIO_USB_INTS_ENDPOINT_COMPLETE_BITS ) {
     handle_endpoint_irq(rport, XFER_RESULT_SUCCESS, &rport->ep_complete);

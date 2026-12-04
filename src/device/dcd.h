@@ -44,6 +44,8 @@ typedef enum {
 typedef struct TU_ATTR_ALIGNED(4) {
   uint8_t rhport;
   uint8_t event_id;
+  uint8_t setup_tagid; // SETUP_RECEIVED: the DCD's tag, handed back by dcd_edpt0_setup_begin()
+  uint8_t setup_seq;   // SETUP_RECEIVED: stamped by usbd when queued, the DCD leaves it alone
 
   union {
     // BUS RESET
@@ -105,8 +107,10 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init);
 // Deinitialize controller, unset device mode.
 bool dcd_deinit(uint8_t rhport);
 
-// Interrupt Handler
+// Interrupt Handler, also declared by usbd.h: whichever header comes first declares it
+#ifndef TUSB_USBD_H_
 void dcd_int_handler(uint8_t rhport);
+#endif
 
 // Enable device interrupt
 void dcd_int_enable (uint8_t rhport);
@@ -137,6 +141,12 @@ void dcd_enter_test_mode(uint8_t rhport, tusb_feature_test_mode_t test_selector)
 // Endpoint API
 //--------------------------------------------------------------------+
 
+// Invoked when the stack starts processing a SETUP, with the setup_tagid its DCD put in the event.
+// A DCD can then drop EP0 arms and stalls made for a SETUP that a newer one superseded. Return false
+// if it is already superseded (newer SETUP or bus reset): the stack drops it unprocessed. True does
+// not prevent a later supersession. This API is optional.
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid);
+
 // Invoked when a control transfer's status stage is complete.
 // May help DCD to prepare for next control transfer, this API is optional.
 void dcd_edpt0_status_complete(uint8_t rhport, tusb_control_request_t const * request);
@@ -162,6 +172,12 @@ void dcd_edpt_stall           (uint8_t rhport, uint8_t ep_addr);
 // clear stall, data toggle is also reset to DATA0
 // This API never calls with control endpoints, since it is auto cleared when receiving setup packet
 void dcd_edpt_clear_stall     (uint8_t rhport, uint8_t ep_addr);
+
+// Abort the transfer of an endpoint that isn't stalled, if any, without stalling it: the endpoint is left idle with its
+// data toggle kept, and the aborted transfer reports no completion (one already reported is not taken back).
+// Return false if not supported: usbd_edpt_abort() then stalls and clears the endpoint instead.
+// This API is optional, and never called with control endpoints.
+bool dcd_edpt_abort_xfer      (uint8_t rhport, uint8_t ep_addr);
 
 #ifdef TUP_DCD_EDPT_CLOSE_API
 // Close an endpoint.
@@ -190,6 +206,11 @@ TU_ATTR_ALWAYS_INLINE static inline void dcd_event_bus_signal (uint8_t rhport, d
   dcd_event_t event;
   event.rhport = rhport;
   event.event_id = eid;
+  // DCDs without a frame counter signal DCD_EVENT_SOF here, and usbd reads sof.frame_count (GCC 14 LTO:
+  // -Wmaybe-uninitialized). eid is a constant at almost every call site, so only SOF sites pay the store.
+  if (eid == DCD_EVENT_SOF) {
+    event.sof.frame_count = 0;
+  }
   dcd_event_handler(&event, in_isr);
 }
 
@@ -202,11 +223,12 @@ TU_ATTR_ALWAYS_INLINE static inline  void dcd_event_bus_reset (uint8_t rhport, t
   dcd_event_handler(&event, in_isr);
 }
 
-// helper to send setup received
-TU_ATTR_ALWAYS_INLINE static inline void dcd_event_setup_received(uint8_t rhport, uint8_t const * setup, bool in_isr) {
+// helper to send setup received, tagged with setup_tagid for dcd_edpt0_setup_begin()
+TU_ATTR_ALWAYS_INLINE static inline void dcd_event_setup_received_tagid(uint8_t rhport, uint8_t const * setup, uint8_t setup_tagid, bool in_isr) {
   dcd_event_t event;
   event.rhport = rhport;
   event.event_id = DCD_EVENT_SETUP_RECEIVED;
+  event.setup_tagid = setup_tagid;
   (void) memcpy(&event.setup_received, setup, sizeof(tusb_control_request_t));
   // USB wire format is little-endian. Convert multi-byte fields to host byte order
   // so the stack always sees correct values regardless of CPU endianness.
@@ -214,6 +236,11 @@ TU_ATTR_ALWAYS_INLINE static inline void dcd_event_setup_received(uint8_t rhport
   event.setup_received.wIndex  = tu_le16toh(event.setup_received.wIndex);
   event.setup_received.wLength = tu_le16toh(event.setup_received.wLength);
   dcd_event_handler(&event, in_isr);
+}
+
+// helper to send setup received
+TU_ATTR_ALWAYS_INLINE static inline void dcd_event_setup_received(uint8_t rhport, uint8_t const * setup, bool in_isr) {
+  dcd_event_setup_received_tagid(rhport, setup, 0, in_isr);
 }
 
 // helper to send transfer complete event

@@ -22,6 +22,14 @@
 #define NETD_PACKET_SIZE  (CFG_TUD_NET_PACKET_PREFIX_LEN + CFG_TUD_NET_MTU + CFG_TUD_NET_PACKET_PREFIX_LEN)
 #define NETD_CONTROL_SIZE 120
 
+// A controller that writes a full packet whatever the transfer has left (TUP_DCD_EDPT_OUT_WHOLE_PACKET, e.g. dwc2 DMA)
+// receives into a buffer of whole max-size packets, so a host sending more than NETD_PACKET_SIZE stays inside it
+#if TUP_DCD_EDPT_OUT_WHOLE_PACKET
+  #define NETD_RX_BUFSIZE TU_ROUND_UP(NETD_PACKET_SIZE, TUD_EPSIZE_BULK_MAX)
+#else
+  #define NETD_RX_BUFSIZE NETD_PACKET_SIZE
+#endif
+
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF
 //--------------------------------------------------------------------+
@@ -48,7 +56,7 @@ typedef struct ecm_notify_struct {
 } ecm_notify_t;
 
 typedef struct {
-  TUD_EPBUF_DEF(rx, NETD_PACKET_SIZE);
+  TUD_EPBUF_DEF(rx, NETD_RX_BUFSIZE);
   TUD_EPBUF_DEF(tx, NETD_PACKET_SIZE);
 
   TUD_EPBUF_DEF(notify, sizeof(ecm_notify_t));
@@ -68,6 +76,9 @@ static bool ecm_link_is_up = true;  // Store link state for ECM mode
 //--------------------------------------------------------------------+
 TU_ATTR_WEAK void tud_network_set_packet_filter_cb(uint16_t packet_filter) {
   (void) packet_filter;
+}
+
+TU_ATTR_WEAK void tud_network_init_cb(void) {
 }
 
 void tud_network_recv_renew(void) {
@@ -176,6 +187,8 @@ uint16_t netd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
     // Open endpoint pair for RNDIS
     TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, 2, TUSB_XFER_BULK, &_netd_itf.ep_out, &_netd_itf.ep_in), 0);
 
+    tud_network_init_cb();
+
     // we are ready to transmit a packet
     can_xmit = true;
 
@@ -198,7 +211,7 @@ static void ecm_report(bool nc) {
     },
   };
 
-  const uint32_t link_bps = (tud_speed_get() == TUSB_SPEED_HIGH) ? 480000000U : 12000000U;
+  const uint32_t link_bps = tud_network_link_bitrate();
   const ecm_notify_t ecm_notify_csc = {
     .header = {
       .bmRequestType = 0xA1,
@@ -253,6 +266,7 @@ bool netd_control_xfer_cb (uint8_t rhport, uint8_t stage, tusb_control_request_t
 
                 // TODO should be merge with RNDIS's after endpoint opened
                 // Also should have opposite callback for application to disable network !!
+                tud_network_init_cb();
                 can_xmit = true; // we are ready to transmit a packet
                 tud_network_recv_renew(); // prepare for incoming packets
               }
@@ -306,7 +320,8 @@ bool netd_control_xfer_cb (uint8_t rhport, uint8_t stage, tusb_control_request_t
         request->bmRequestType_bit.direction == TUSB_DIR_OUT &&
         _netd_itf.itf_num == request->wIndex) {
       if (!_netd_itf.ecm_mode) {
-        rndis_class_set_handler(_netd_epbuf.ctrl, request->wLength);
+        // ctrl buffer only holds NETD_CONTROL_SIZE bytes; pass the count actually received
+        rndis_class_set_handler(_netd_epbuf.ctrl, tu_min16(request->wLength, NETD_CONTROL_SIZE));
       }
     }
   }
@@ -318,7 +333,9 @@ static void handle_incoming_packet(uint32_t len) {
   uint8_t* pnt = _netd_epbuf.rx;
   uint32_t size = 0;
 
-  if (_netd_itf.ecm_mode) {
+  if (!TUD_VALIDATE_BASIC(len <= NETD_PACKET_SIZE)) {
+    // longer than any valid frame: drop it
+  } else if (_netd_itf.ecm_mode) {
     size = len;
   } else {
     rndis_data_packet_t* r = (rndis_data_packet_t*)((void*)pnt);
